@@ -8,6 +8,7 @@ import json
 import re
 import time
 from collections.abc import AsyncGenerator
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, aclosing
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -32,6 +33,13 @@ from astrbot.core.provider.register import provider_cls_map, provider_registry
 from astrbot.core.utils.media_utils import resolve_media_ref_to_base64_data
 
 from .oauth_client import GoogleOAuthStore
+
+try:
+    from astrbot.core.provider.sources.chat_request import chat_request
+except ModuleNotFoundError as exc:
+    if exc.name != "astrbot.core.provider.sources.chat_request":
+        raise
+    chat_request = None  # Older AstrBot versions only collect turn-level usage.
 
 PROVIDER_TYPE_NAME = "google_oauth_chat_completion"
 PROVIDER_DISPLAY_NAME = "Google OAuth (Interactions)"
@@ -1108,17 +1116,36 @@ class GoogleOAuthProvider(Provider):
         url: str,
         payload: dict[str, Any],
         access_token: str,
+        conversation_id: str | None,
     ) -> AsyncGenerator[LLMResponse, None]:
         headers = self.build_inference_headers(access_token)
         client = self._get_http_client()
         model_id = str(payload.get("model") or self.get_model())
 
-        async with client.stream(
-            "POST",
-            url,
-            headers=headers,
-            json=payload,
-        ) as response:
+        def open_stream() -> AbstractAsyncContextManager[httpx.Response]:
+            return client.stream("POST", url, headers=headers, json=payload)
+
+        async with AsyncExitStack() as stack:
+            attempt = None
+            if chat_request is None:
+                response = await stack.enter_async_context(open_stream())
+            else:
+                response, attempt = await stack.enter_async_context(
+                    chat_request(
+                        self,
+                        PROVIDER_DISPLAY_NAME,
+                        model_id,
+                        open_stream,
+                        conversation_id=conversation_id,
+                        max_attempts=1,
+                        streaming=True,
+                    )
+                )
+
+            def mark_first_token() -> None:
+                if attempt is not None:
+                    attempt.mark_first_token()
+
             if response.status_code >= 400:
                 body_bytes = await response.aread()
                 body_text = body_bytes.decode("utf-8", errors="replace")
@@ -1139,7 +1166,6 @@ class GoogleOAuthProvider(Provider):
             latest_signature: str | None = None
             tool_calls: list[dict[str, Any]] = []
             active_tool: dict[str, Any] | None = None
-            latest_usage: dict[str, Any] | None = None
             final_usage: TokenUsage | None = None
             context_token_usage: int | None = None
             terminal_status = "completed"
@@ -1211,6 +1237,7 @@ class GoogleOAuthProvider(Provider):
                             latest_signature = sig.strip()
                         initial_think = _join_text_parts(step.get("summary"))
                         if initial_think:
+                            mark_first_token()
                             thinking_parts.append(initial_think)
                             yield LLMResponse(
                                 role="assistant",
@@ -1220,6 +1247,7 @@ class GoogleOAuthProvider(Provider):
                     elif step_type == "model_output":
                         initial_text = _join_text_parts(step.get("content"))
                         if initial_text:
+                            mark_first_token()
                             text_parts.append(initial_text)
                             yield LLMResponse(
                                 role="assistant",
@@ -1227,6 +1255,7 @@ class GoogleOAuthProvider(Provider):
                                 is_chunk=True,
                             )
                     elif step_type == "function_call":
+                        mark_first_token()
                         tool_counter += 1
                         name = str(step.get("name") or "tool")
                         call_id = str(
@@ -1257,6 +1286,7 @@ class GoogleOAuthProvider(Provider):
                     if delta_type == "text":
                         piece = delta.get("text")
                         if isinstance(piece, str) and piece:
+                            mark_first_token()
                             text_parts.append(piece)
                             yield LLMResponse(
                                 role="assistant",
@@ -1270,6 +1300,7 @@ class GoogleOAuthProvider(Provider):
                             else _join_text_parts(delta.get("content"))
                         )
                         if think_piece:
+                            mark_first_token()
                             thinking_parts.append(think_piece)
                             yield LLMResponse(
                                 role="assistant",
@@ -1293,6 +1324,8 @@ class GoogleOAuthProvider(Provider):
                                 else ""
                             )
                         )
+                        if arg_chunk:
+                            mark_first_token()
                         if active_tool is None:
                             tool_counter += 1
                             name = str(delta.get("name") or "tool")
@@ -1315,32 +1348,17 @@ class GoogleOAuthProvider(Provider):
                         active_tool["_partial_json"] += arg_chunk
                     continue
 
-                if event_type == "step.stop":
-                    if isinstance(event.get("usage"), dict):
-                        latest_usage = event["usage"]
-                    _finalize_active_tool()
-                    continue
-
-                if event_type in ("interaction.completed", "interaction.complete"):
-                    _finalize_active_tool()
-                    saw_completion = True
-                    interaction = (
-                        event.get("interaction")
-                        if isinstance(event.get("interaction"), dict)
-                        else event
-                    )
-                    terminal_status = str(interaction.get("status") or "completed")
-                    if terminal_status in ("failed", "cancelled", "budget_exceeded"):
-                        raise GoogleInteractionsError(
-                            f"Google Interactions API completed with status: {terminal_status}"
-                        )
-                    interaction_usage = interaction.get("usage")
-                    raw_usage = (
-                        interaction_usage
-                        if isinstance(interaction_usage, dict)
-                        else latest_usage
-                    )
-                    if isinstance(raw_usage, dict):
+                if event_type in (
+                    "step.stop",
+                    "interaction.completed",
+                    "interaction.complete",
+                ):
+                    is_terminal = event_type != "step.stop"
+                    interaction = event.get("interaction") if is_terminal else None
+                    details = interaction if isinstance(interaction, dict) else event
+                    # Both events report cumulative usage; the latest snapshot wins.
+                    raw_usage = details.get("usage")
+                    if isinstance(raw_usage, dict) and raw_usage:
                         prompt_tokens = int(raw_usage.get("total_input_tokens") or 0)
                         cached_tokens = int(raw_usage.get("total_cached_tokens") or 0)
                         output_tokens = int(raw_usage.get("total_output_tokens") or 0)
@@ -1354,10 +1372,25 @@ class GoogleOAuthProvider(Provider):
                             input_cached=cached_tokens,
                             output=output_tokens + thought_tokens,
                         )
-                        if isinstance(interaction_usage, dict) and prompt_tokens > 0:
+                        if attempt is not None:
+                            attempt.usage = final_usage
+                        if is_terminal and prompt_tokens > 0:
                             # Exclude hidden thought tokens from retained context size.
                             context_token_usage = (
                                 prompt_tokens + tool_use_tokens + output_tokens
+                            )
+
+                    _finalize_active_tool()
+                    if is_terminal:
+                        saw_completion = True
+                        terminal_status = str(details.get("status") or "completed")
+                        if terminal_status in (
+                            "failed",
+                            "cancelled",
+                            "budget_exceeded",
+                        ):
+                            raise GoogleInteractionsError(
+                                f"Google Interactions API completed with status: {terminal_status}"
                             )
 
             _finalize_active_tool()
@@ -1407,7 +1440,8 @@ class GoogleOAuthProvider(Provider):
             )
             if context_token_usage is not None:
                 final_resp.context_token_usage = context_token_usage
-            yield final_resp
+        # Consumers can stop iterating as soon as they receive the terminal response.
+        yield final_resp
 
     async def text_chat_stream(
         self,
@@ -1440,7 +1474,7 @@ class GoogleOAuthProvider(Provider):
             extra_user_content_parts: Optional extra user content parts.
             tool_choice: Tool choice policy ("auto" or "required").
             request_max_retries: Total HTTP attempt budget (>= 1). Defaults to 2.
-            **kwargs: Extra keyword arguments ignored by this adapter.
+            **kwargs: Optional conversation_id for AstrBot request statistics.
 
         Yields:
             Incremental LLMResponse chunks (is_chunk=True) and one terminal
@@ -1475,11 +1509,17 @@ class GoogleOAuthProvider(Provider):
         for attempt_idx in range(max_attempts):
             emitted_any = False
             try:
-                async for item in self._stream_once(
-                    url=url, payload=payload, access_token=access_token
-                ):
-                    emitted_any = True
-                    yield item
+                async with aclosing(
+                    self._stream_once(
+                        url=url,
+                        payload=payload,
+                        access_token=access_token,
+                        conversation_id=kwargs.get("conversation_id"),
+                    )
+                ) as stream:
+                    async for item in stream:
+                        emitted_any = True
+                        yield item
                 return
             except GoogleInteractionsError as exc:
                 has_more = attempt_idx + 1 < max_attempts

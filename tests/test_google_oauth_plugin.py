@@ -9,19 +9,23 @@ import json
 import os
 import stat
 import time
+from collections.abc import AsyncIterator
+from contextlib import aclosing
 from copy import deepcopy
 from email.utils import formatdate
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
+import pytest_asyncio
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+from sqlmodel import select
 
 from astrbot.api.web import PluginRequest, bind_request_context
 from astrbot.core.agent.message import (
@@ -32,6 +36,8 @@ from astrbot.core.agent.message import (
 )
 from astrbot.core.agent.tool import FunctionTool, ToolSet
 from astrbot.core.config.default import CONFIG_METADATA_2
+from astrbot.core.db.po import ChatRequestStat
+from astrbot.core.db.sqlite import SQLiteDatabase
 from astrbot.core.exceptions import EmptyModelOutputError
 from astrbot.core.provider.entities import (
     ProviderMetaData,
@@ -39,7 +45,9 @@ from astrbot.core.provider.entities import (
     ToolCallsResult,
 )
 from astrbot.core.provider.register import provider_cls_map, provider_registry
+from astrbot.core.provider.sources import chat_request as chat_request_module
 from astrbot.dashboard.services.plugin_page_service import PluginPageService
+from astrbot.dashboard.services.stat_service import StatService
 from data.plugins.astrbot_plugin_google_oauth import provider as provider_module
 from data.plugins.astrbot_plugin_google_oauth.main import (
     PLUGIN_NAME,
@@ -66,6 +74,19 @@ from data.plugins.astrbot_plugin_google_oauth.provider import (
     normalize_and_validate_api_base,
     unregister_google_oauth_provider,
 )
+
+
+@pytest_asyncio.fixture
+async def usage_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[SQLiteDatabase]:
+    db = SQLiteDatabase(str(tmp_path / "requests.db"))
+    monkeypatch.setattr(chat_request_module, "db_helper", db)
+    try:
+        yield db
+    finally:
+        await db.chat_usage_writer.close()
+        await db.engine.dispose()
 
 
 def _b64url(raw: bytes) -> str:
@@ -619,6 +640,7 @@ def test_api_base_validation_inheritance_and_layered_header_overrides() -> None:
 @pytest.mark.asyncio
 async def test_fragmented_sse_schema_refs_context_immutability_and_retries(
     tmp_path: Path,
+    usage_db: SQLiteDatabase,
 ) -> None:
     store = GoogleOAuthStore(tmp_path / "stream_data")
     store.configure(client_id="cid-s", client_secret="csec-s")
@@ -769,6 +791,7 @@ async def test_fragmented_sse_schema_refs_context_immutability_and_retries(
         tool_calls_result=prior_tcr,
         func_tool=toolset,
         system_prompt="Be concise.",
+        conversation_id="conv-retry",
         tool_choice="required",
         request_max_retries=2,
     ):
@@ -804,6 +827,30 @@ async def test_fragmented_sse_schema_refs_context_immutability_and_retries(
     # context_token_usage excludes hidden thought tokens (100 + 10 + 15 = 125).
     assert final.context_token_usage == 125
 
+    await usage_db.chat_usage_writer.flush()
+    async with usage_db.get_db() as session:
+        rows = (
+            (
+                await session.execute(
+                    select(ChatRequestStat).order_by(ChatRequestStat.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert [(row.status, row.token_output) for row in rows] == [
+        ("error", None),
+        ("error", None),
+        ("completed", 20),
+    ]
+    assert rows[-1].conversation_id == "conv-retry"
+    assert rows[-1].provider_id == "google_oauth/gemini-4-hydrogen"
+    assert rows[-1].provider_model == "gemini-4-hydrogen"
+    stats = await StatService(usage_db, MagicMock(), {}).get_provider_token_stats(1)
+    assert stats["range_total_calls"] == 3
+    assert stats["range_total_tokens"] == 130
+    assert stats["range_cache_hit_rate"] == pytest.approx(20 / 110)
+
     # Non-object tool arguments must fail.
     provider._http_client = httpx.AsyncClient(
         transport=httpx.MockTransport(
@@ -836,6 +883,69 @@ async def test_fragmented_sse_schema_refs_context_immutability_and_retries(
         await provider.text_chat(prompt="hi", request_max_retries=1)
 
     await provider.terminate()
+
+
+@pytest.mark.asyncio
+async def test_usage_on_stream_close_and_completion(
+    tmp_path: Path,
+    usage_db: SQLiteDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = GoogleOAuthStore(tmp_path)
+    monkeypatch.setattr(
+        store, "get_valid_access_token", AsyncMock(return_value="token")
+    )
+    monkeypatch.setattr(
+        provider_module,
+        "_RUNTIME_STATE",
+        provider_module.PluginRuntimeState(active=True, oauth_store=store),
+    )
+    events = [
+        {"event_type": "step.delta", "delta": {"type": "text", "text": "first"}},
+        {
+            "event_type": "step.stop",
+            "usage": {"total_input_tokens": 5, "total_cached_tokens": 2},
+        },
+        {"event_type": "step.delta", "delta": {"type": "text", "text": "second"}},
+        {"event_type": "interaction.completed", "interaction": {"status": "completed"}},
+    ]
+    body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, text=body))
+    provider = GoogleOAuthProvider({"id": "stream-test", "model": "gemini-test"}, {})
+    async with httpx.AsyncClient(transport=transport) as client:
+        provider._http_client = client
+        async with aclosing(provider.text_chat_stream(prompt="test")) as stream:
+            assert (await anext(stream)).completion_text == "first"
+            assert (await anext(stream)).completion_text == "second"
+
+        async with aclosing(provider.text_chat_stream(prompt="test")) as stream:
+            async for item in stream:
+                if not item.is_chunk:
+                    assert item.usage is not None and item.usage.total == 5
+                    break
+            # The completed record must exist before the caller closes the generator.
+            await usage_db.chat_usage_writer.flush()
+            async with usage_db.get_db() as session:
+                rows = (
+                    (
+                        await session.execute(
+                            select(ChatRequestStat).order_by(ChatRequestStat.id)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            assert [
+                (r.status, r.token_input_other, r.token_input_cached) for r in rows
+            ] == [
+                ("aborted", 3, 2),
+                ("completed", 3, 2),
+            ]
+            assert all(r.time_to_first_token is not None for r in rows)
+
+        monkeypatch.setattr(provider_module, "chat_request", None)
+        response = await provider.text_chat(prompt="older AstrBot")
+        assert response.usage is not None and response.usage.total == 5
 
 
 @pytest.mark.asyncio
@@ -1005,6 +1115,7 @@ async def test_web_api_principal_isolation_and_foreign_collision_rollback(
 async def test_deterministic_tool_and_payload_serialization_for_prompt_cache(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    usage_db: SQLiteDatabase,
 ) -> None:
     store = GoogleOAuthStore(tmp_path)
     monkeypatch.setattr(
@@ -1072,6 +1183,12 @@ async def test_deterministic_tool_and_payload_serialization_for_prompt_cache(
                 contexts=history, func_tool=ToolSet(tools)
             )
             assert result.usage is not None and result.usage.input_cached == 40
+
+        await usage_db.chat_usage_writer.flush()
+        stats = await StatService(usage_db, MagicMock(), {}).get_provider_token_stats(1)
+        assert stats["range_total_calls"] == 2
+        assert stats["range_total_tokens"] == 100
+        assert stats["range_cache_hit_rate"] == pytest.approx(0.8)
 
         provider.provider_config["custom_extra_body"] = {"temperature": float("nan")}
         with pytest.raises(ValueError, match="JSON"):

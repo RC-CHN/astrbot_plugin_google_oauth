@@ -18,6 +18,7 @@ An [AstrBot](https://github.com/AstrBotDevs/AstrBot) plugin that registers a Goo
   - Rejects plugin-scoped API key principals (`api_key:*`) and scopes pending login attempts to the initiating dashboard user.
 - **Native AstrBot Provider Integration (`google_oauth_chat_completion`)**:
   - Registers cleanly during enabled plugin initialization and tears down live instances, Web APIs, registry entries, and cached schema templates on disable/reload.
+  - Reports each inference attempt to AstrBot versions with request-level Dashboard statistics, including cached input and output usage when Google supplies them.
   - Supports streaming (`text_chat_stream`) and non-streaming (`text_chat`), multi-turn history, images, Function Calling (including local JSON Schema `$ref` resolution), Thinking / `thought_signature`, `context_token_usage`, and layered `custom_headers` overrides (`plugin < provider source < model`).
 
 ## Installation
