@@ -1,0 +1,83 @@
+{
+  "client_id": {
+    "description": "Google OAuth Client ID",
+    "type": "string",
+    "default": "",
+    "hint": "Your Google OAuth Desktop App Client ID (falls back to GOOGLE_OAUTH_CLIENT_ID env var when empty)."
+  },
+  "client_secret": {
+    "description": "Google OAuth Client Secret",
+    "type": "string",
+    "secret": true,
+    "default": "",
+    "hint": "Your Google OAuth Desktop App Client Secret (falls back to GOOGLE_OAUTH_CLIENT_SECRET env var when empty)."
+  },
+  "scope": {
+    "description": "OAuth Scope",
+    "type": "string",
+    "default": "openid email profile https://www.googleapis.com/auth/generative-language.peruserquota",
+    "hint": "Space-separated OAuth scopes requested during Google sign-in."
+  },
+  "custom_headers": {
+    "description": "自定义请求头（覆盖默认头）",
+    "type": "dict",
+    "default": {},
+    "hint": "附加并按忽略大小写覆盖发往 Google Interactions 推理接口的 HTTP 请求头（例如 User-Agent、x-goog-api-client、Api-Revision）。Authorization 与 Content-Type 由协议强制管理。"
+  },
+  "advanced": {
+    "description": "高级设置",
+    "type": "object",
+    "collapsed": true,
+    "items": {
+      "api_base": {
+        "description": "API Base URL",
+        "type": "string",
+        "default": "https://generativelanguage.googleapis.com/v1beta",
+        "hint": "Must use the official https://generativelanguage.googleapis.com origin."
+      },
+      "api_revision": {
+        "description": "Api-Revision Header",
+        "type": "string",
+        "default": "2026-05-20",
+        "hint": "Interactions API revision header sent unless overridden in custom_headers."
+      },
+      "loopback_port": {
+        "description": "Loopback 回调端口",
+        "type": "int",
+        "default": 8787,
+        "hint": "Localhost callback listener port (falls back to an ephemeral free port if busy)."
+      },
+      "proxy": {
+        "description": "HTTP 代理",
+        "type": "string",
+        "default": "",
+        "hint": "Optional HTTP/HTTPS proxy URL. Leave empty to inherit AstrBot environment proxy settings."
+      },
+      "timeout": {
+        "description": "请求超时（秒）",
+        "type": "int",
+        "default": 300,
+        "hint": "HTTP stream read timeout in seconds."
+      },
+      "thinking_level": {
+        "description": "默认思考等级",
+        "type": "string",
+        "default": "",
+        "options": ["", "low", "medium", "high", "xhigh"],
+        "hint": "Optional default thinking_level for Interactions generation_config. Leave empty to let the model decide automatically."
+      },
+      "models": {
+        "description": "模型列表",
+        "type": "list",
+        "default": [
+          "gemini-4-hydrogen",
+          "gemini-4-neon",
+          "gemini-4-carbon",
+          "gemini-3.5-flash-lite",
+          "gemini-flash-lite-latest"
+        ],
+        "hint": "Static model catalog returned by get_models() because per-user-quota OAuth tokens cannot call models.list."
+      }
+    }
+  }
+}

@@ -1,0 +1,12 @@
+name: astrbot_plugin_google_oauth
+display_name: Google OAuth Provider
+desc: Google OAuth (PKCE + DPoP) chat provider adapter for Google Interactions per-user-quota API
+version: v0.1.0
+author: RC-CHN
+repo: https://github.com/RC-CHN/astrbot_plugin_google_oauth
+views:
+  - name: oauth
+    target: plugin_page
+    title: Google OAuth
+    description: Sign in with Google OAuth (PKCE + DPoP), inspect token status, and test inference.
+    version: 1
