@@ -330,6 +330,14 @@ async def test_oauth_loopback_exchange_dpop_refresh_nonce_and_revoke(
     assert store._credential.dpop_nonce == "refresh-nonce-2"
     assert store._credential.refresh_token == "refresh-1"
 
+    # Reopen the file as a fresh plugin instance and refresh using the persisted key.
+    await store.shutdown()
+    store = GoogleOAuthStore(cred_file.parent)
+    store.configure(client_id="my-client-id", client_secret="my-client-secret")
+    store._http_client_factory = lambda: httpx.AsyncClient(transport=transport)
+    assert store.get_public_status()["authenticated"]
+    assert await store.get_valid_access_token() == token2
+
     # Force refresh again -> hits invalid_dpop_proof -> retries with Date skew.
     token3 = await store.get_valid_access_token(force_refresh=True)
     assert token3 == "access-3"
