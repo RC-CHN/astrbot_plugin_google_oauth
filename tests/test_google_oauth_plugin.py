@@ -38,6 +38,7 @@ from astrbot.core.provider.entities import (
 )
 from astrbot.core.provider.register import provider_cls_map, provider_registry
 from astrbot.dashboard.services.plugin_page_service import PluginPageService
+from data.plugins.astrbot_plugin_google_oauth import provider as provider_module
 from data.plugins.astrbot_plugin_google_oauth.main import (
     PLUGIN_NAME,
     GoogleOAuthPlugin,
@@ -55,6 +56,7 @@ from data.plugins.astrbot_plugin_google_oauth.oauth_client import (
     validate_id_token_claims,
 )
 from data.plugins.astrbot_plugin_google_oauth.provider import (
+    DEFAULT_USER_AGENT,
     PROVIDER_TYPE_NAME,
     GoogleInteractionsError,
     GoogleOAuthProvider,
@@ -485,6 +487,31 @@ async def test_concurrent_refresh_coalescing_and_logout_race(tmp_path: Path) -> 
     with pytest.raises(GoogleOAuthError, match="changed while refreshing"):
         await t3
     assert store._credential is None
+
+
+def test_default_inference_headers_match_opencode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        provider_module, "_RUNTIME_STATE", provider_module.PluginRuntimeState()
+    )
+    provider = GoogleOAuthProvider(
+        {"id": "p-opencode", "type": PROVIDER_TYPE_NAME, "model": "gemini-4-hydrogen"},
+        {},
+    )
+    headers = provider.build_inference_headers("tok-opencode")
+    lower = {k.lower(): v for k, v in headers.items()}
+    assert lower["user-agent"] == "opencode/2.4.3"
+    assert lower["authorization"] == "Bearer tok-opencode"
+    assert lower["content-type"] == "application/json"
+    # OpenCode sends no x-goog-api-client and no Api-Revision on this endpoint.
+    assert "x-goog-api-client" not in lower
+    assert "api-revision" not in lower
+
+    schema_path = Path(__file__).resolve().parents[1] / "_conf_schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    assert schema["custom_headers"]["default"] == {"User-Agent": DEFAULT_USER_AGENT}
+    assert schema["advanced"]["items"]["api_revision"]["default"] == ""
 
 
 def test_api_base_validation_inheritance_and_layered_header_overrides() -> None:

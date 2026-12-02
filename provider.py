@@ -15,7 +15,6 @@ from urllib.parse import urlparse
 import httpx
 
 import astrbot.core.message.components as Comp
-from astrbot import __version__ as ASTRBOT_VERSION
 from astrbot.api import logger
 from astrbot.api.provider import Provider
 from astrbot.core.agent.message import AudioURLPart, ContentPart, ImageURLPart, TextPart
@@ -37,7 +36,8 @@ from .oauth_client import GoogleOAuthStore
 PROVIDER_TYPE_NAME = "google_oauth_chat_completion"
 PROVIDER_DISPLAY_NAME = "Google OAuth (Interactions)"
 DEFAULT_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
-DEFAULT_API_REVISION = "2026-05-20"
+DEFAULT_USER_AGENT = "opencode/2.4.3"
+DEFAULT_API_REVISION = ""
 DEFAULT_MODELS = [
     "gemini-4-hydrogen",
     "gemini-4-neon",
@@ -583,8 +583,7 @@ class GoogleOAuthProvider(Provider):
         """
         state = get_runtime_state()
         by_lower: dict[str, tuple[str, str]] = {
-            "user-agent": ("User-Agent", f"astrbot/{ASTRBOT_VERSION}"),
-            "x-goog-api-client": ("x-goog-api-client", f"astrbot/{ASTRBOT_VERSION}"),
+            "user-agent": ("User-Agent", DEFAULT_USER_AGENT),
         }
         if state.api_revision:
             by_lower["api-revision"] = ("Api-Revision", state.api_revision)

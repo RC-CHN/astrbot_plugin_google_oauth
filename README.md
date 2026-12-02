@@ -3,7 +3,7 @@
 An [AstrBot](https://github.com/AstrBotDevs/AstrBot) plugin that registers a Google OAuth 2.0 (PKCE + OIDC + RFC 9449 DPoP) chat completion provider targeting Google's Interactions `perUserQuota` API (`v1beta/interactions:createPerUserQuota`).
 
 > [!IMPORTANT]
-> This plugin **does not bundle any third-party OAuth `client_id`, `client_secret`, or third-party client headers**. You must configure your own authorized Google OAuth Desktop App credentials (and any required `custom_headers`) in plugin settings or environment variables.
+> Configure your own authorized Google OAuth Desktop App credentials in plugin settings or environment variables. Inference requests use the OpenCode User-Agent by default. You can override it in `custom_headers`.
 
 ## Features
 
@@ -43,9 +43,9 @@ Open **Plugins -> `astrbot_plugin_google_oauth` -> Config** in AstrBot Dashboard
 | `client_id` | `""` | Your Google OAuth Desktop App Client ID (falls back to `GOOGLE_OAUTH_CLIENT_ID`). |
 | `client_secret` | `""` | Your Google OAuth Desktop App Client Secret (password field; falls back to `GOOGLE_OAUTH_CLIENT_SECRET`). |
 | `scope` | `openid email profile https://www.googleapis.com/auth/generative-language.peruserquota` | OAuth scopes requested during sign-in (must include `openid` and `generative-language.peruserquota`). |
-| `custom_headers` | `{}` | Optional HTTP headers merged case-insensitively onto inference requests (e.g. `User-Agent`, `x-goog-api-client`, `Api-Revision`). Set a header value to `""` to omit a default header. |
+| `custom_headers` | `{"User-Agent": "opencode/2.4.3"}` | HTTP headers merged case-insensitively onto inference requests; the preset matches OpenCode's attribution. Set a header value to `""` to omit the default. |
 | `advanced.api_base` | `https://generativelanguage.googleapis.com/v1beta` | Must target the official HTTPS `generativelanguage.googleapis.com` origin. |
-| `advanced.api_revision` | `2026-05-20` | Default `Api-Revision` header unless overridden in `custom_headers`. |
+| `advanced.api_revision` | `""` | Optional `Api-Revision` header; empty omits it to match OpenCode's request shape. |
 | `advanced.loopback_port` | `8787` | Preferred localhost OAuth callback port (`0` for ephemeral). |
 | `advanced.proxy` | `""` | Optional HTTP proxy URL (inherits AstrBot environment proxy when empty). |
 | `advanced.timeout` | `300` | Stream read timeout in seconds. |

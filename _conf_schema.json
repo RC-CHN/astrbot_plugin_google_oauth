@@ -21,8 +21,10 @@
   "custom_headers": {
     "description": "自定义请求头（覆盖默认头）",
     "type": "dict",
-    "default": {},
-    "hint": "附加并按忽略大小写覆盖发往 Google Interactions 推理接口的 HTTP 请求头（例如 User-Agent、x-goog-api-client、Api-Revision）。Authorization 与 Content-Type 由协议强制管理。"
+    "default": {
+      "User-Agent": "opencode/2.4.3"
+    },
+    "hint": "发往 Google Interactions 推理接口的 HTTP 请求头（忽略大小写覆盖；预置 User-Agent 与 OpenCode opencode/2.4.3 一致）。将某项设为空字符串可省略该默认头。Authorization 与 Content-Type 由协议强制管理。"
   },
   "advanced": {
     "description": "高级设置",
@@ -38,8 +40,8 @@
       "api_revision": {
         "description": "Api-Revision Header",
         "type": "string",
-        "default": "2026-05-20",
-        "hint": "Interactions API revision header sent unless overridden in custom_headers."
+        "default": "",
+        "hint": "Optional Api-Revision header; empty omits it to match OpenCode's request shape. custom_headers still override it."
       },
       "loopback_port": {
         "description": "Loopback 回调端口",
