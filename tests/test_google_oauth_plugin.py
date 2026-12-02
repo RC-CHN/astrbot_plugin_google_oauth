@@ -9,10 +9,12 @@ import json
 import os
 import stat
 import time
+from copy import deepcopy
 from email.utils import formatdate
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -989,3 +991,95 @@ async def test_web_api_principal_isolation_and_foreign_collision_rollback(
     assert PROVIDER_TYPE_NAME not in tmpl_map
     assert ctx.registered_web_apis == []
     assert terminated_ids == ["google_oauth/gemini-4-hydrogen"]
+
+
+@pytest.mark.asyncio
+async def test_deterministic_tool_and_payload_serialization_for_prompt_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = GoogleOAuthStore(tmp_path)
+    monkeypatch.setattr(
+        store, "get_valid_access_token", AsyncMock(return_value="tok-cache")
+    )
+    monkeypatch.setattr(
+        provider_module,
+        "_RUNTIME_STATE",
+        provider_module.PluginRuntimeState(active=True, oauth_store=store),
+    )
+    captured: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request.content)
+        return httpx.Response(
+            200,
+            content=(
+                b'data: {"event_type":"step.start","step":{"type":"model_output","content":[{"type":"text","text":"ok"}]}}\n\n'
+                b'data: {"event_type":"interaction.completed","interaction":{"status":"completed","usage":{"total_input_tokens":50,"total_cached_tokens":40}}}\n\n'
+            ),
+        )
+
+    weather = FunctionTool(
+        name="weather",
+        description="Fetch weather",
+        parameters={
+            "type": "object",
+            "properties": {
+                "units": {"type": "string", "enum": ["metric", "imperial"]},
+                "city": {"type": "string"},
+            },
+            "required": ["units", "city"],
+        },
+    )
+    search = FunctionTool(
+        name="search", description="Search", parameters={"type": "object"}
+    )
+    reordered = deepcopy(weather)
+    params = reordered.parameters
+    params["properties"] = dict(reversed(params["properties"].items()))
+    params["required"].reverse()
+
+    provider = GoogleOAuthProvider({"id": "p-cache", "type": PROVIDER_TYPE_NAME}, {})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider._http_client = client
+        for tools, arguments in (
+            ([weather, search], {"values": ["z", "a"], 2: "two"}),
+            ([search, reordered], '{"2":"two","values":["z","a"]}'),
+        ):
+            history = [
+                {"role": "user", "content": "check"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "search", "arguments": arguments},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+            ]
+            result = await provider.text_chat(
+                contexts=history, func_tool=ToolSet(tools)
+            )
+            assert result.usage is not None and result.usage.input_cached == 40
+
+        provider.provider_config["custom_extra_body"] = {"temperature": float("nan")}
+        with pytest.raises(ValueError, match="JSON"):
+            await provider.text_chat(prompt="invalid temperature")
+
+    assert len(captured) == 2
+    assert captured[0] == captured[1]
+    body = json.loads(captured[0])
+    assert [tool["name"] for tool in body["tools"]] == ["search", "weather"]
+    schema = body["tools"][1]["parameters"]
+    assert schema["required"] == ["city", "units"]
+    assert schema["properties"]["units"]["enum"] == ["metric", "imperial"]
+    assert weather.parameters["required"] == ["units", "city"]
+    assert [step["type"] for step in body["input"]] == [
+        "user_input",
+        "function_call",
+        "function_result",
+    ]
+    assert body["input"][1]["arguments"] == {"2": "two", "values": ["z", "a"]}

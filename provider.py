@@ -197,6 +197,22 @@ def format_interactions_http_error(
     return f"Google Interactions API error HTTP {status_code}{retry_note}: {snippet}"
 
 
+def _sort_json_objects(value: Any) -> Any:
+    """Order object members by their JSON key while preserving array order."""
+    if isinstance(value, dict):
+        # Native tool arguments may mix string keys with numbers or other JSON scalars.
+        keys = sorted(
+            value,
+            key=lambda key: (
+                key if isinstance(key, str) else json.dumps(key, allow_nan=False)
+            ),
+        )
+        return {key: _sort_json_objects(value[key]) for key in keys}
+    if isinstance(value, (list, tuple)):
+        return [_sort_json_objects(item) for item in value]
+    return value
+
+
 def _resolve_json_pointer(root: dict[str, Any], ref: str) -> Any:
     if not ref.startswith("#/"):
         return None
@@ -265,6 +281,8 @@ def _sanitize_tool_schema(
                 )
                 for prop_name, prop_val in value.items()
             }
+        elif key == "required" and isinstance(value, list):
+            cleaned[key] = sorted(value, key=str)
         elif key == "items" and isinstance(value, dict):
             cleaned[key] = _sanitize_tool_schema(
                 value, tool_name=tool_name, root=schema_root, seen_refs=seen_refs
@@ -1017,6 +1035,7 @@ class GoogleOAuthProvider(Provider):
                     }
                 )
             if tools_payload:
+                tools_payload.sort(key=lambda item: item["name"])
                 mapped_choice = "any" if tool_choice == "required" else tool_choice
                 generation_config["tool_choice"] = mapped_choice
 
@@ -1032,7 +1051,7 @@ class GoogleOAuthProvider(Provider):
             body["tools"] = tools_payload
         if generation_config:
             body["generation_config"] = generation_config
-        return body
+        return _sort_json_objects(body)
 
     async def _iter_sse_frames(
         self, response: httpx.Response
